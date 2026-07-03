@@ -1,0 +1,14 @@
+# secrets
+.env
+
+# python
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# generated artifacts
+generated_videos/
+
+# macOS
+.DS_Store
