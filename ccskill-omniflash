@@ -1,0 +1,310 @@
+#!/bin/bash
+#
+# ccskill-omniflash - Video Generation Skill for Claude Code (Gemini Omni Flash)
+#
+# Usage: ccskill-omniflash <command> [args...]
+#
+# 自己位置解決ディスパッチャ。~/.local/bin からの symlink で呼ばれても
+# readlink で実体位置を辿り、CCSKILL_OMNIFLASH_DIR を解決する。
+#
+
+set -e
+
+# Resolve CCSKILL_OMNIFLASH_DIR from this script's location (follow symlinks)
+SCRIPT_PATH="$0"
+while [ -L "$SCRIPT_PATH" ]; do
+    LINK_TARGET=$(readlink "$SCRIPT_PATH")
+    case "$LINK_TARGET" in
+        /*) SCRIPT_PATH="$LINK_TARGET" ;;
+        *)  SCRIPT_PATH="$(dirname "$SCRIPT_PATH")/$LINK_TARGET" ;;
+    esac
+done
+CCSKILL_OMNIFLASH_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+export CCSKILL_OMNIFLASH_DIR
+
+GREEN='\033[0;32m'
+RED='\033[0;31m'
+YELLOW='\033[1;33m'
+NC='\033[0m'
+
+if [ -f "$CCSKILL_OMNIFLASH_DIR/VERSION" ]; then
+    VERSION=$(cat "$CCSKILL_OMNIFLASH_DIR/VERSION")
+else
+    VERSION=$(cd "$CCSKILL_OMNIFLASH_DIR" && git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+fi
+
+# ギャラリーストア(全プロジェクト横断の生成動画蓄積先)
+GALLERY_DIR="${CCSKILL_OMNIFLASH_GALLERY_DIR:-$HOME/.ccskill-omniflash/gallery}"
+
+show_help() {
+    cat << EOF
+ccskill-omniflash - Video Generation Skill for Claude Code (Gemini Omni Flash)
+
+Usage: ccskill-omniflash <command> [args...]
+
+Commands:
+  generate <prompt> [options...]   Generate / edit a video (generate_video.py)
+  browse [--port N] [--bind ADDR] [--no-open]
+                                   Browse all generated videos in your browser
+  doctor                           Diagnose environment (no secrets read)
+  uninstall                        Remove symlinks (~/.local/bin, ~/.claude/skills)
+  version                          Show version
+  help                             Show this help
+
+Examples:
+  ccskill-omniflash generate "a red paper crane unfolding on a desk, no dialogue"
+  ccskill-omniflash generate "animate this sketch" --reference sketch.png
+  ccskill-omniflash generate "make the sky golden hour" --continue-from <interaction_id>
+  ccskill-omniflash browse
+
+Note: video generation is expensive (about \$1 per 10-second video).
+
+Version: $VERSION
+Master:  $CCSKILL_OMNIFLASH_DIR
+EOF
+}
+
+_require_venv() {
+    PYTHON="$CCSKILL_OMNIFLASH_DIR/venv/bin/python"
+    if [ ! -x "$PYTHON" ]; then
+        echo -e "${RED}Error: venv not found: $CCSKILL_OMNIFLASH_DIR/venv${NC}" >&2
+        echo "" >&2
+        echo "Run the installer first:" >&2
+        echo "  cd $CCSKILL_OMNIFLASH_DIR && ./install.sh" >&2
+        exit 1
+    fi
+}
+
+cmd_generate() {
+    _require_venv
+    exec "$PYTHON" "$CCSKILL_OMNIFLASH_DIR/generate_video.py" "$@"
+}
+
+# browse: ギャラリーストアに Web アプリ一式を同期し、ローカル HTTP サーバで閲覧する。
+# アプリは html/css/js のみの静的構成。データは index.json を fetch して表示する。
+cmd_browse() {
+    local port=8766
+    local bind="127.0.0.1"
+    local sync_only=0
+    local no_open=0
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --port)
+                shift
+                port="$1"
+                ;;
+            --bind)
+                # リモート開発などで別マシンのブラウザから見る場合に指定
+                # (例: --bind 0.0.0.0)。デフォルトはローカル限定
+                shift
+                bind="$1"
+                ;;
+            --sync-only)
+                sync_only=1
+                ;;
+            --no-open)
+                no_open=1
+                ;;
+            *)
+                echo -e "${RED}Error: unknown browse option '$1'${NC}" >&2
+                exit 1
+                ;;
+        esac
+        shift
+    done
+
+    local app_src="$CCSKILL_OMNIFLASH_DIR/browser"
+    if [ ! -f "$app_src/index.html" ]; then
+        echo -e "${RED}Error: browser app not found: $app_src${NC}" >&2
+        exit 1
+    fi
+
+    mkdir -p "$GALLERY_DIR/videos"
+
+    # Web アプリ一式を同期(git pull 後も browse のたびに最新化される)
+    /bin/cp -f "$app_src/index.html" "$GALLERY_DIR/index.html"
+    /bin/cp -f "$app_src/app.css" "$GALLERY_DIR/app.css"
+    /bin/cp -f "$app_src/app.js" "$GALLERY_DIR/app.js"
+
+    # index.json が無ければ空マニフェストを用意(既存は上書きしない)
+    if [ ! -f "$GALLERY_DIR/index.json" ]; then
+        printf '{\n  "entries": []\n}\n' > "$GALLERY_DIR/index.json"
+    fi
+
+    echo -e "${GREEN}✓ Gallery synced: $GALLERY_DIR${NC}"
+
+    if [ "$sync_only" -eq 1 ]; then
+        exit 0
+    fi
+
+    _require_venv
+
+    local url="http://127.0.0.1:$port/"
+    echo ""
+    echo -e "Browse your generated videos at: ${GREEN}$url${NC}"
+    echo "(Press Ctrl+C to stop)"
+    echo ""
+
+    if [ "$no_open" -eq 0 ] && command -v open > /dev/null 2>&1; then
+        # サーバ起動を少し待ってからブラウザを開く
+        (sleep 1 && open "$url") &
+    fi
+
+    exec "$PYTHON" -m http.server "$port" --bind "$bind" --directory "$GALLERY_DIR"
+}
+
+# doctor: 環境を診断する。
+# 重要: 秘密ファイル(.env)の中身は一切読まない。
+# env 変数の有無とファイルの存在のみで判定し、キー値は絶対に出力しない。
+cmd_doctor() {
+    local ok="${GREEN}✓${NC}" ng="${RED}✗${NC}" warn="${YELLOW}⚠${NC}"
+    local hard_fail=0
+
+    echo "ccskill-omniflash doctor"
+    echo "Master: $CCSKILL_OMNIFLASH_DIR"
+    echo ""
+
+    # --- Environment ---
+    echo "Environment:"
+
+    local python="$CCSKILL_OMNIFLASH_DIR/venv/bin/python"
+    if [ -x "$python" ] && "$python" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+        local pyver
+        pyver="$("$python" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>/dev/null)"
+        echo -e "  $ok Python venv ($pyver)"
+    else
+        echo -e "  $ng Python venv (>= 3.10)  → cd $CCSKILL_OMNIFLASH_DIR && ./install.sh"
+        hard_fail=1
+    fi
+
+    if [ -x "$python" ] && "$python" -c 'import google.genai, dotenv' 2>/dev/null; then
+        if "$python" -c 'import google.genai as g; c=g.Client(api_key="x"); import sys; sys.exit(0 if hasattr(c, "interactions") else 1)' 2>/dev/null; then
+            echo -e "  $ok Dependencies (google-genai with Interactions API, python-dotenv)"
+        else
+            echo -e "  $ng google-genai is too old (Interactions API missing; >= 2.3.0 required)  → cd $CCSKILL_OMNIFLASH_DIR && ./install.sh"
+            hard_fail=1
+        fi
+    else
+        echo -e "  $ng Dependencies  → cd $CCSKILL_OMNIFLASH_DIR && ./install.sh"
+        hard_fail=1
+    fi
+
+    local bin_link="$HOME/.local/bin/ccskill-omniflash"
+    if [ -L "$bin_link" ]; then
+        echo -e "  $ok Command on PATH ($bin_link)"
+    else
+        echo -e "  $warn Command symlink missing ($bin_link)  → ./install.sh"
+    fi
+
+    case ":$PATH:" in
+        *":$HOME/.local/bin:"*) echo -e "  $ok ~/.local/bin is in PATH" ;;
+        *) echo -e "  $warn ~/.local/bin not in PATH  → add: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
+    esac
+
+    if [ -f "$HOME/.claude/skills/ccskill-omniflash/SKILL.md" ]; then
+        echo -e "  $ok User skill registered (~/.claude/skills/ccskill-omniflash)"
+    else
+        echo -e "  $warn User skill not registered  → ./install.sh"
+    fi
+
+    echo ""
+
+    # --- API key (presence-based; secrets are NEVER read) ---
+    echo "Gemini API key (GEMINI_API_KEY; presence-based, secrets are not read):"
+
+    if [ -n "${GEMINI_API_KEY:-}" ]; then
+        echo -e "  $ok GEMINI_API_KEY set in environment"
+    elif [ -f "$CCSKILL_OMNIFLASH_DIR/.env" ]; then
+        echo -e "  $ok .env present (contents not inspected)"
+    else
+        echo -e "  $ng GEMINI_API_KEY not configured — video generation will fail"
+        echo "     Get a key: https://aistudio.google.com/apikey"
+        echo "     Then: echo 'GEMINI_API_KEY=your-api-key' > $CCSKILL_OMNIFLASH_DIR/.env"
+        hard_fail=1
+    fi
+
+    echo ""
+
+    # --- Gallery ---
+    echo "Gallery store:"
+    if [ -f "$GALLERY_DIR/index.json" ]; then
+        echo -e "  $ok $GALLERY_DIR"
+    else
+        echo -e "  $warn Not initialized yet (created on first generation or 'browse')"
+    fi
+
+    echo ""
+    echo "  Note: API key check is presence-based. The definitive test is running an"
+    echo "  actual generation (ccskill-omniflash generate \"...\"). Mind the cost:"
+    echo "  about \$1 per 10-second video."
+    echo ""
+
+    if [ "$hard_fail" -eq 1 ]; then
+        echo -e "${RED}doctor: problems found (see ✗ above).${NC}"
+        exit 1
+    fi
+    echo -e "${GREEN}doctor: ready.${NC}"
+    exit 0
+}
+
+cmd_uninstall() {
+    BIN_LINK="$HOME/.local/bin/ccskill-omniflash"
+    SKILL_LINK="$HOME/.claude/skills/ccskill-omniflash"
+
+    if [ -L "$BIN_LINK" ]; then
+        /bin/rm -f "$BIN_LINK"
+        echo -e "${GREEN}✓ Removed: $BIN_LINK${NC}"
+    else
+        echo "Not installed (no symlink): $BIN_LINK"
+    fi
+
+    if [ -L "$SKILL_LINK" ]; then
+        /bin/rm -f "$SKILL_LINK"
+        echo -e "${GREEN}✓ Removed: $SKILL_LINK${NC}"
+    else
+        echo "Not installed (no symlink): $SKILL_LINK"
+    fi
+
+    echo ""
+    echo "The repository and venv are kept intact: $CCSKILL_OMNIFLASH_DIR"
+    echo "Your gallery store is kept intact: $GALLERY_DIR"
+    echo "To reinstall: cd $CCSKILL_OMNIFLASH_DIR && ./install.sh"
+}
+
+if [ $# -eq 0 ]; then
+    show_help
+    exit 0
+fi
+
+COMMAND="$1"
+shift
+
+case "$COMMAND" in
+    generate)
+        cmd_generate "$@"
+        ;;
+    browse)
+        cmd_browse "$@"
+        ;;
+    doctor)
+        cmd_doctor "$@"
+        ;;
+    uninstall)
+        cmd_uninstall "$@"
+        ;;
+    help|--help|-h)
+        show_help
+        exit 0
+        ;;
+    version|--version|-v)
+        echo "ccskill-omniflash $VERSION"
+        exit 0
+        ;;
+    *)
+        echo -e "${RED}Error: Unknown command '$COMMAND'${NC}" >&2
+        echo "" >&2
+        show_help >&2
+        exit 1
+        ;;
+esac
